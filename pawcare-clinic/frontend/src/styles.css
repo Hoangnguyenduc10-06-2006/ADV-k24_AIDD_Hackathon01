@@ -45,3 +45,19 @@ th { background: #f1f5f9; }
 .banner { padding: 10px; border-radius: 6px; margin-bottom: 12px; }
 .banner.ok { background: #dcfce7; color: #166534; }
 .banner.err { background: #fee2e2; color: #991b1b; }
+.action-cell { display: flex; flex-wrap: wrap; gap: 4px; }
+.action-cell button { padding: 4px 8px; font-size: 12px; }
+.inline-panel {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  background: #f1f5f9;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+}
+.inline-panel ul { margin: 6px 0; padding-left: 20px; width: 100%; }
+.report-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
+.report-box { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 10px 12px; line-height: 1.6; }
