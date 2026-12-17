@@ -1,6 +1,9 @@
 package com.pawcare.controller;
 
+import com.pawcare.dto.CompleteStayRequest;
 import com.pawcare.dto.CreateStayRequest;
+import com.pawcare.dto.RescheduleStayRequest;
+import com.pawcare.model.RescheduleLog;
 import com.pawcare.model.Stay;
 import com.pawcare.service.StayService;
 import java.util.List;
@@ -19,13 +22,40 @@ public class StayController {
   }
 
   @GetMapping
-  public Map<String, List<Stay>> listStays(@RequestParam(required = false) String status) {
-    return Map.of("stays", stayService.listStays(status));
+  public Map<String, List<Stay>> listStays(
+      @RequestParam(required = false) String status,
+      @RequestParam(required = false) String petName) {
+    return Map.of("stays", stayService.listStays(status, petName));
   }
 
   @PostMapping
   public ResponseEntity<Map<String, Stay>> createStay(@RequestBody CreateStayRequest request) {
     Stay created = stayService.createStay(request);
     return ResponseEntity.status(HttpStatus.CREATED).body(Map.of("stay", created));
+  }
+
+  @PatchMapping("/{id}/cancel")
+  public Map<String, Stay> cancelStay(@PathVariable Long id) {
+    return Map.of("stay", stayService.cancelStay(id));
+  }
+
+  @PatchMapping("/{id}/reschedule")
+  public Map<String, Object> rescheduleStay(
+      @PathVariable Long id,
+      @RequestBody(required = false) RescheduleStayRequest request) {
+    String newDate = request == null ? null : request.getNewDate();
+    return stayService.rescheduleStay(id, newDate);
+  }
+
+  @GetMapping("/{id}/reschedules")
+  public Map<String, List<RescheduleLog>> getReschedules(@PathVariable Long id) {
+    return Map.of("history", stayService.getReschedules(id));
+  }
+
+  @PatchMapping("/{id}/complete")
+  public Map<String, Stay> completeStay(
+      @PathVariable Long id,
+      @RequestBody(required = false) CompleteStayRequest request) {
+    return Map.of("stay", stayService.completeStay(id, request));
   }
 }

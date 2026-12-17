@@ -1,29 +1,40 @@
 package com.pawcare.service;
 
+import com.pawcare.dto.CompleteStayRequest;
 import com.pawcare.dto.CreateStayRequest;
 import com.pawcare.exception.ApiException;
 import com.pawcare.model.KennelType;
+import com.pawcare.model.RescheduleLog;
 import com.pawcare.model.Stay;
 import com.pawcare.model.StayStatus;
+import com.pawcare.repository.RescheduleLogRepository;
 import com.pawcare.repository.StayRepository;
 import java.time.LocalDate;
 import java.time.format.DateTimeParseException;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
+import java.util.Map;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class StayService {
   public static final int MAX_CAPACITY_PER_TYPE = 4;
+  public static final int MAX_RESCHEDULE_COUNT = 2;
+  public static final int MAX_PAW10_DISCOUNT = 100_000;
 
   private final StayRepository stayRepository;
+  private final RescheduleLogRepository rescheduleLogRepository;
   private final String configuredToday;
 
   public StayService(
       StayRepository stayRepository,
+      RescheduleLogRepository rescheduleLogRepository,
       @Value("${pawcare.today:2026-12-20}") String configuredToday) {
     this.stayRepository = stayRepository;
+    this.rescheduleLogRepository = rescheduleLogRepository;
     this.configuredToday = configuredToday;
   }
 
@@ -42,13 +53,23 @@ public class StayService {
     }
   }
 
-  public List<Stay> listStays(String statusFilter) {
-    List<Stay> stays = stayRepository.findAllByOrderByIdAsc();
-    if (statusFilter != null && !statusFilter.isEmpty()) {
-      StayStatus targetStatus = StayStatus.valueOf(statusFilter);
-      stays = stays.stream().filter(stay -> stay.getStatus() == targetStatus).toList();
+  public List<Stay> listStays(String statusFilter, String petNameFilter) {
+    StayStatus targetStatus = null;
+    if (statusFilter != null && !statusFilter.isBlank()) {
+      try {
+        targetStatus = StayStatus.valueOf(statusFilter.trim());
+      } catch (IllegalArgumentException ex) {
+        throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid status: " + statusFilter);
+      }
     }
-    return stays;
+    String normalizedPetName = petNameFilter == null ? "" : petNameFilter.trim().toLowerCase();
+    final StayStatus finalStatus = targetStatus;
+
+    return stayRepository.findAllByOrderByIdAsc().stream()
+        .filter(stay -> finalStatus == null || stay.getStatus() == finalStatus)
+        .filter(stay -> normalizedPetName.isEmpty()
+            || stay.getPetName().toLowerCase().contains(normalizedPetName))
+        .toList();
   }
 
   public Stay createStay(CreateStayRequest request) {
@@ -84,5 +105,148 @@ public class StayService {
     stay.setTotalPrice(kennelType.getPricePerNight() * request.getNights());
     stay.setStatus(StayStatus.BOOKED);
     return stayRepository.save(stay);
+  }
+
+  public Stay cancelStay(Long stayId) {
+    Stay stay = stayRepository.findById(stayId)
+        .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Stay not found"));
+    if (stay.getStatus() != StayStatus.BOOKED) {
+      throw new ApiException(HttpStatus.CONFLICT, "Only BOOKED stays can be cancelled");
+    }
+    stay.setStatus(StayStatus.CANCELLED);
+    return stayRepository.save(stay);
+  }
+
+  public int calculateRescheduleFee(int totalPrice, long daysBefore) {
+    if (daysBefore >= 3) {
+      return 0;
+    }
+    if (daysBefore >= 1) {
+      return (int) Math.round(totalPrice * 0.15);
+    }
+    return (int) Math.round(totalPrice * 0.30);
+  }
+
+  @Transactional
+  public Map<String, Object> rescheduleStay(Long stayId, String rawNewDate) {
+    Stay stay = stayRepository.findById(stayId)
+        .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Stay not found"));
+    if (stay.getStatus() != StayStatus.BOOKED) {
+      throw new ApiException(HttpStatus.CONFLICT, "Only BOOKED stays can be rescheduled");
+    }
+
+    LocalDate today = getToday();
+    LocalDate newDate = parseStrictDate(rawNewDate, "newDate");
+    if (newDate.isBefore(today)) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "newDate cannot be before TODAY");
+    }
+    if (newDate.equals(stay.getCheckInDate())) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "newDate must differ from current checkInDate");
+    }
+
+    if (stay.getRescheduleCount() >= MAX_RESCHEDULE_COUNT) {
+      throw new ApiException(HttpStatus.CONFLICT, "Maximum reschedule limit (2) reached");
+    }
+
+    long daysBefore = ChronoUnit.DAYS.between(today, stay.getCheckInDate());
+    if (daysBefore < 0) {
+      throw new ApiException(HttpStatus.CONFLICT, "Cannot reschedule a stay whose check-in date has passed");
+    }
+
+    long usedCapacity = stayRepository.countByCheckInDateAndKennelTypeAndStatus(
+        newDate, stay.getKennelType(), StayStatus.BOOKED);
+    if (usedCapacity >= MAX_CAPACITY_PER_TYPE) {
+      throw new ApiException(HttpStatus.CONFLICT, "No available kennels of this type on the new date");
+    }
+
+    LocalDate oldDate = stay.getCheckInDate();
+    int fee = calculateRescheduleFee(stay.getTotalPrice(), daysBefore);
+    stay.setCheckInDate(newDate);
+    stay.setRescheduleCount(stay.getRescheduleCount() + 1);
+    stay.setTotalFee(stay.getTotalFee() + fee);
+    Stay savedStay = stayRepository.save(stay);
+
+    RescheduleLog log = new RescheduleLog();
+    log.setStayId(stayId);
+    log.setOldDate(oldDate);
+    log.setNewDate(newDate);
+    log.setDaysBefore((int) daysBefore);
+    log.setFee(fee);
+    log.setCreatedAt(today);
+    rescheduleLogRepository.save(log);
+
+    List<RescheduleLog> history = rescheduleLogRepository.findByStayIdOrderByIdAsc(stayId);
+    return Map.of("stay", savedStay, "fee", fee, "history", history);
+  }
+
+  public List<RescheduleLog> getReschedules(Long stayId) {
+    if (!stayRepository.existsById(stayId)) {
+      throw new ApiException(HttpStatus.NOT_FOUND, "Stay not found");
+    }
+    return rescheduleLogRepository.findByStayIdOrderByIdAsc(stayId);
+  }
+
+  @Transactional
+  public Stay completeStay(Long stayId, CompleteStayRequest request) {
+    Stay stay = stayRepository.findById(stayId)
+        .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Stay not found"));
+    if (stay.getStatus() != StayStatus.BOOKED) {
+      throw new ApiException(HttpStatus.CONFLICT, "Only BOOKED stays can be completed");
+    }
+
+    LocalDate today = getToday();
+    if (stay.getCheckInDate().isAfter(today)) {
+      throw new ApiException(HttpStatus.CONFLICT, "Cannot complete stay before check-in date");
+    }
+
+    String code = request == null || request.getLoyaltyCode() == null
+        ? ""
+        : request.getLoyaltyCode().trim();
+    int discount = 0;
+    if (!code.isEmpty()) {
+      if (!"PAW10".equals(code)) {
+        throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid loyaltyCode");
+      }
+      if (stay.getNights() < 2) {
+        throw new ApiException(HttpStatus.BAD_REQUEST, "PAW10 requires at least 2 nights");
+      }
+      discount = Math.min(MAX_PAW10_DISCOUNT, (int) Math.round(stay.getTotalPrice() * 0.10));
+    }
+
+    int finalAmount = stay.getTotalPrice() + stay.getTotalFee() - discount;
+    stay.setDiscount(discount);
+    stay.setFinalAmount(finalAmount);
+    stay.setStatus(StayStatus.COMPLETED);
+    stay.setCompletedDate(today);
+    return stayRepository.save(stay);
+  }
+
+  public Map<String, Object> getDailyReport(String rawDate) {
+    LocalDate date = parseStrictDate(rawDate, "date");
+
+    List<Stay> bookedOnDate = stayRepository.findByCheckInDateAndStatus(date, StayStatus.BOOKED);
+    long smallBooked = bookedOnDate.stream().filter(s -> s.getKennelType() == KennelType.SMALL).count();
+    long largeBooked = bookedOnDate.stream().filter(s -> s.getKennelType() == KennelType.LARGE).count();
+
+    List<Stay> completedOnDate = stayRepository.findByCompletedDateAndStatus(date, StayStatus.COMPLETED);
+    int totalPrice = completedOnDate.stream().mapToInt(Stay::getTotalPrice).sum();
+    int totalFee = completedOnDate.stream().mapToInt(Stay::getTotalFee).sum();
+    int totalDiscount = completedOnDate.stream().mapToInt(Stay::getDiscount).sum();
+    int totalFinalAmount = completedOnDate.stream().mapToInt(Stay::getFinalAmount).sum();
+
+    return Map.of(
+        "date", date.toString(),
+        "capacity", Map.of(
+            "maxPerType", MAX_CAPACITY_PER_TYPE,
+            "smallBooked", smallBooked,
+            "smallAvailable", MAX_CAPACITY_PER_TYPE - smallBooked,
+            "largeBooked", largeBooked,
+            "largeAvailable", MAX_CAPACITY_PER_TYPE - largeBooked),
+        "revenue", Map.of(
+            "completedCount", completedOnDate.size(),
+            "totalPrice", totalPrice,
+            "totalFee", totalFee,
+            "totalDiscount", totalDiscount,
+            "totalFinalAmount", totalFinalAmount));
   }
 }
